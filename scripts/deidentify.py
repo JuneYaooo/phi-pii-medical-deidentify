@@ -237,7 +237,7 @@ BANK_CARD_TEXT_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 
 
 def _label_pattern(labels, value_pattern):
-    label_expression = "|".join(re.escape(label) for label in sorted(labels, key=len, reverse=True))
+    label_expression = "|".join(detector.label_pattern(label) for label in sorted(labels, key=len, reverse=True))
     return re.compile(
         rf"(?P<label>{label_expression})(?P<separator>\s*[：:]?\s*)(?P<value>{value_pattern})",
         re.MULTILINE,

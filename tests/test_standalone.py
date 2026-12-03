@@ -38,6 +38,30 @@ def test_text_rules_mask_identity_and_preserve_clinical_text():
     assert "高血压" in redacted
 
 
+def test_padded_labels_with_spaces_still_mask_values():
+    redacted, _, _ = redact_native_text("姓    名：张三  性　　别：女  病 历 号：A123456  诊断：高血压")
+    assert "张三" not in redacted
+    assert "A123456" not in redacted
+    assert "女" in redacted and "高血压" in redacted
+
+    layouts = [
+        [{"text": "姓    名：张三", "box": [40, 120, 200, 140]}],
+        [{"text": "姓", "box": [40, 120, 58, 140]}, {"text": "名：张三", "box": [95, 120, 200, 140]}],
+        [{"text": "姓    名：", "box": [40, 120, 130, 140]}, {"text": "张三", "box": [140, 120, 180, 140]}],
+    ]
+    for records in layouts:
+        detections = detector.detect(records, image_size=(1200, 854))
+        name_boxes = [item["box"] for item in detections if item["entity"] == "NAME"]
+        assert name_boxes
+        assert all(box[0] >= 95 for box in name_boxes)
+
+
+def test_staff_name_label_with_spaces_is_not_masked_as_patient():
+    records = [{"text": "随访医生姓 名：李四", "box": [40, 120, 220, 140]}]
+    detections = detector.detect(records, image_size=(1200, 854))
+    assert not any(item["entity"] == "NAME" for item in detections)
+
+
 def test_medical_report_order_number_is_masked_even_when_partially_obscured():
     records = [{"text": "单号：202 ***** 281", "box": [10, 10, 250, 40]}]
 

@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import re
 import statistics
@@ -174,11 +175,38 @@ def make_detection(entity, source, record_index, text, box, span=None):
     }
 
 
+def _is_cjk(character):
+    return "\u4e00" <= character <= "\u9fff"
+
+
+@functools.lru_cache(maxsize=None)
+def _label_regex(label):
+    # Printed forms often pad CJK labels to a fixed width, e.g. "姓    名" or "病 历 号".
+    parts = [re.escape(label[0])]
+    for previous, character in zip(label, label[1:]):
+        if _is_cjk(previous) and _is_cjk(character):
+            parts.append(r"[ \t\u3000]*")
+        parts.append(re.escape(character))
+    return re.compile("".join(parts))
+
+
+def label_pattern(label):
+    return _label_regex(label).pattern
+
+
+def find_label(text, label):
+    return _label_regex(label).search(text)
+
+
+def has_label(text, labels):
+    return any(find_label(text, label) for label in labels)
+
+
 def label_for_text(text):
     matches = []
     for entity, labels in LABELS.items():
         for label in labels:
-            if label in text:
+            if find_label(text, label):
                 matches.append((len(label), entity, label))
     if matches:
         _, entity, label = max(matches)
@@ -187,11 +215,16 @@ def label_for_text(text):
 
 
 def is_staff_name_text(text):
-    return any(hint in text for hint in STAFF_NAME_HINTS)
+    return has_label(text, STAFF_NAME_HINTS)
 
 
-def inline_value_span(text, entity, label):
-    start = text.find(label) + len(label)
+def inline_value_span(text, entity, label, label_end=None):
+    if label_end is None:
+        match = find_label(text, label)
+        if not match:
+            return None
+        label_end = match.end()
+    start = label_end
     while start < len(text) and text[start] in " ：:\t":
         start += 1
     remainder = text[start:]
@@ -346,7 +379,7 @@ def virtual_match_detections(records, rows):
     for row in rows:
         for segment in row_item_segments(row):
             text, mapping = virtual_row(segment)
-            row_has_id_label = any(label in text for label in LABELS["ID_NUMBER"])
+            row_has_id_label = has_label(text, LABELS["ID_NUMBER"])
             for match in PHONE_RE.finditer(text):
                 hits.extend(mapped_match(records, mapping, match.span(), "PHONE", "split-row"))
             for match in LANDLINE_RE.finditer(text):
@@ -360,10 +393,10 @@ def virtual_match_detections(records, rows):
                 if valid_luhn(match.group(0)):
                     hits.extend(mapped_match(records, mapping, match.span(), "BANK_CARD", "split-row-luhn"))
             for label in LABELS["ID_NUMBER"]:
-                position = text.find(label)
-                if position < 0:
+                label_match = find_label(text, label)
+                if not label_match:
                     continue
-                value_start = position + len(label)
+                value_start = label_match.end()
                 while value_start < len(text) and text[value_start] in " ：:":
                     value_start += 1
                 match = re.match(r"[A-Za-z0-9][A-Za-z0-9\-]{5,23}", text[value_start:])
@@ -377,10 +410,10 @@ def virtual_match_detections(records, rows):
                     ))
                 break
             for label in LABELS["BANK_CARD"]:
-                position = text.find(label)
-                if position < 0:
+                label_match = find_label(text, label)
+                if not label_match:
                     continue
-                value_start = position + len(label)
+                value_start = label_match.end()
                 while value_start < len(text) and text[value_start] in " ：:":
                     value_start += 1
                 match = re.match(r"\d{13,19}", text[value_start:])
@@ -394,17 +427,34 @@ def virtual_match_detections(records, rows):
                     ))
                 break
             for label in LABELS["MEDICAL_ID"]:
-                position = text.find(label)
-                if position < 0:
+                label_match = find_label(text, label)
+                if not label_match:
                     continue
-                value_start = position + len(label)
+                value_start = label_match.end()
                 while value_start < len(text) and text[value_start] in " ：:":
                     value_start += 1
                 match = re.match(r"[A-Za-z0-9][A-Za-z0-9_./\-]{1,}", text[value_start:])
                 if match:
                     hits.extend(mapped_match(records, mapping, (value_start + match.start(), value_start + match.end()), "MEDICAL_ID", "split-row"))
                 break
+            hits.extend(virtual_name_detections(records, text, mapping))
     return hits
+
+
+def virtual_name_detections(records, text, mapping):
+    # OCR may split a padded label such as "姓    名：张三" into "姓" and "名：张三".
+    for label in sorted(LABELS["NAME"], key=len, reverse=True):
+        if not _is_cjk(label[0]):
+            continue
+        label_match = find_label(text, label)
+        if not label_match:
+            continue
+        prefix = text[:label_match.end()]
+        if any(match.end() == len(prefix) for hint in STAFF_NAME_HINTS for match in _label_regex(hint).finditer(prefix)):
+            return []
+        span = inline_value_span(text, "NAME", label, label_match.end())
+        return mapped_match(records, mapping, span, "NAME", "split-row-name") if span else []
+    return []
 
 
 def mapped_match(records, mapping, span, entity, source):
@@ -476,7 +526,7 @@ def address_block_detections(records):
     ordered = sorted(enumerate(records), key=lambda item: (item[1]["box"][1], item[1]["box"][0]))
     median_height = statistics.median([rect_height(record["box"]) for _, record in ordered]) if ordered else 1.0
     for position, (label_index, label_record) in enumerate(ordered):
-        label = next((value for value in LABELS["ADDRESS"] if value in label_record["text"]), None)
+        label = next((value for value in LABELS["ADDRESS"] if find_label(label_record["text"], value)), None)
         if not label:
             continue
         previous_y = rect_center(label_record["box"])[1]
@@ -484,7 +534,7 @@ def address_block_detections(records):
             _, other_y = rect_center(other["box"])
             if other_y - previous_y > median_height * 1.8:
                 break
-            boundary = next((value for value in FIELD_BOUNDARY_LABELS if value in other["text"]), None)
+            boundary = next((value for value in FIELD_BOUNDARY_LABELS if find_label(other["text"], value)), None)
             if boundary and boundary not in LABELS["ADDRESS"]:
                 break
             same_line = abs(other_y - rect_center(label_record["box"])[1]) <= median_height * 0.8
@@ -787,8 +837,8 @@ def identity_row_detections(records, rows, image_size):
         if row["center_y"] > height_limit:
             continue
         text = " ".join(record["text"] for _, record in row["items"])
-        hint_count = sum(1 for hint in IDENTITY_ROW_HINTS if hint in text)
-        anchor = any(value in text for value in ("姓名", "患者", "病案号", "病历号", "住院号", "门诊号", "申请号", "病理号", "检查号"))
+        hint_count = sum(1 for hint in IDENTITY_ROW_HINTS if find_label(text, hint))
+        anchor = has_label(text, ("姓名", "患者", "病案号", "病历号", "住院号", "门诊号", "申请号", "病理号", "检查号"))
         if not anchor or hint_count < 2:
             continue
         for index, record in row["items"]:
@@ -812,7 +862,7 @@ def contact_address_row_detections(rows):
     for row in rows:
         text = "".join(record["text"] for _, record in row["items"])
         hierarchy_markers = sum(marker in text for marker in ("省", "市", "区", "县", "镇", "乡", "村", "路", "街", "号"))
-        complete_address_label = any(label in text for label in LABELS["ADDRESS"])
+        complete_address_label = has_label(text, LABELS["ADDRESS"])
         if "联系" not in text or hierarchy_markers < 2 or complete_address_label:
             continue
         for index, record in row["items"]:
@@ -920,7 +970,7 @@ def organization_contact_indexes(records, image_size=None):
             rect_center(record["box"])[1]
             for record in records
             if rect_center(record["box"])[1] > anchor_y
-            and any(label in record["text"] for label in patient_anchors)
+            and has_label(record["text"], patient_anchors)
         ]
         if boundaries:
             upper_y = min(upper_y, min(boundaries))
